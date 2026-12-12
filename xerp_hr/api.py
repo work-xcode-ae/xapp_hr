@@ -128,7 +128,29 @@ def _serialize_checkin(row: dict) -> dict:
     }
 
 
+def _get_active_workflow_states(doctype: str) -> tuple[str | None, list[str]]:
+    """Return (workflow_state_field, [state_names]) for an active Workflow on doctype, if any."""
+    wf = frappe.db.get_value(
+        "Workflow",
+        {"document_type": doctype, "is_active": 1},
+        ["name", "workflow_state_field"],
+        as_dict=True,
+    )
+    if not wf:
+        return None, []
+    states = frappe.get_all(
+        "Workflow Document State",
+        filters={"parent": wf.name},
+        pluck="state",
+    )
+    return wf.workflow_state_field or "workflow_state", states
+
+
 def _serialize_leave(row: dict) -> dict:
+    wf_state = row.get("workflow_state")
+    status = row.get("status") or "Open"
+    if wf_state in {"Withdrawn", "Cancelled"} and status == "Open":
+        status = "Cancelled"
     return {
         "name": row.get("name"),
         "employee": row.get("employee"),
@@ -140,7 +162,8 @@ def _serialize_leave(row: dict) -> dict:
         "total_leave_days": flt(row.get("total_leave_days")),
         "half_day": cint(row.get("half_day")),
         "half_day_date": str(row.get("half_day_date")) if row.get("half_day_date") else None,
-        "status": row.get("status") or "Open",
+        "status": status,
+        "workflow_state": wf_state,
         "description": row.get("description"),
         "posting_date": str(row.get("posting_date")) if row.get("posting_date") else None,
         "leave_approver": row.get("leave_approver"),
@@ -179,31 +202,30 @@ def _serialize_attendance_request(row: dict) -> dict:
     }
 
 
-def _get_employee_leave_balances(employee: str, date: str | None = None) -> list[dict]:
-    target_date = str(getdate(date) if date else getdate(nowdate()))
-
+def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[dict]:
     # Preferred: Use official HRMS leave calculation
     try:
         from hrms.hr.doctype.leave_application.leave_application import get_leave_details
 
         details = get_leave_details(employee, target_date)
         allocation_map = details.get("leave_allocation") or {}
-        balances = []
-        for leave_type, info in allocation_map.items():
-            balances.append(
-                {
-                    "leave_type": leave_type,
-                    "total_allocated": flt(info.get("total_leaves")),
-                    "used": flt(info.get("leaves_taken")),
-                    "pending": flt(info.get("leaves_pending_approval")),
-                    "remaining": flt(info.get("remaining_leaves")),
-                }
-            )
-        return sorted(balances, key=lambda item: item["leave_type"])
+        if allocation_map:
+            balances = []
+            for leave_type, info in allocation_map.items():
+                balances.append(
+                    {
+                        "leave_type": leave_type,
+                        "total_allocated": flt(info.get("total_leaves")),
+                        "used": flt(info.get("leaves_taken")),
+                        "pending": flt(info.get("leaves_pending_approval")),
+                        "remaining": flt(info.get("remaining_leaves")),
+                    }
+                )
+            return sorted(balances, key=lambda item: item["leave_type"])
     except Exception:
         pass
 
-    # Fallback: Direct query on active Leave Allocations
+    # Fallback: Direct query on submitted Leave Allocations covering target_date
     allocations = frappe.get_all(
         "Leave Allocation",
         filters={
@@ -212,7 +234,7 @@ def _get_employee_leave_balances(employee: str, date: str | None = None) -> list
             "from_date": ["<=", target_date],
             "to_date": [">=", target_date],
         },
-        fields=["leave_type", "total_leaves_allocated"],
+        fields=["leave_type", "total_leaves_allocated", "from_date", "to_date"],
     )
     results = []
     for alloc in allocations:
@@ -225,7 +247,7 @@ def _get_employee_leave_balances(employee: str, date: str | None = None) -> list
                   AND status = 'Approved' AND docstatus = 1
                   AND from_date <= %s AND to_date >= %s
                 """,
-                (employee, alloc.leave_type, target_date, target_date),
+                (employee, alloc.leave_type, alloc.to_date, alloc.from_date),
             )[0][0]
         )
         pending = flt(
@@ -250,6 +272,55 @@ def _get_employee_leave_balances(employee: str, date: str | None = None) -> list
             }
         )
     return sorted(results, key=lambda item: item["leave_type"])
+
+
+def _get_employee_leave_balances(employee: str, date: str | None = None) -> list[dict]:
+    target_date = str(getdate(date) if date else getdate(nowdate()))
+    balances = _compute_leave_balances_for_date(employee, target_date)
+
+    # If no allocations exist for today/target_date, fall back to the employee's
+    # nearest upcoming (or most recent) submitted Leave Allocation period.
+    if not balances:
+        upcoming = frappe.get_all(
+            "Leave Allocation",
+            filters={
+                "employee": employee,
+                "docstatus": 1,
+                "from_date": [">", target_date],
+            },
+            fields=["from_date"],
+            order_by="from_date asc",
+            limit_page_length=1,
+        )
+        if upcoming:
+            balances = _compute_leave_balances_for_date(employee, str(upcoming[0].from_date))
+        else:
+            latest = frappe.get_all(
+                "Leave Allocation",
+                filters={"employee": employee, "docstatus": 1},
+                fields=["from_date"],
+                order_by="to_date desc",
+                limit_page_length=1,
+            )
+            if latest:
+                balances = _compute_leave_balances_for_date(employee, str(latest[0].from_date))
+
+    # Also include Leave Without Pay (LWP) types that don't require Leave Allocation
+    existing_types = {b["leave_type"] for b in balances}
+    lwp_types = frappe.get_all("Leave Type", filters={"is_lwp": 1}, pluck="name")
+    for lt in lwp_types:
+        if lt not in existing_types:
+            balances.append(
+                {
+                    "leave_type": lt,
+                    "total_allocated": 0.0,
+                    "used": 0.0,
+                    "pending": 0.0,
+                    "remaining": 0.0,
+                }
+            )
+
+    return sorted(balances, key=lambda item: item["leave_type"])
 
 
 def _get_today_checkins_for_employee(employee: str) -> list[dict]:
@@ -609,27 +680,31 @@ def get_my_leave_applications(status: str | None = None, limit: int = 50, offset
     if status and status != "All":
         filters["status"] = status
 
+    fields = [
+        "name",
+        "employee",
+        "employee_name",
+        "department",
+        "leave_type",
+        "from_date",
+        "to_date",
+        "total_leave_days",
+        "half_day",
+        "half_day_date",
+        "status",
+        "description",
+        "posting_date",
+        "leave_approver",
+        "leave_approver_name",
+        "docstatus",
+    ]
+    if _has_field("Leave Application", "workflow_state"):
+        fields.append("workflow_state")
+
     rows = frappe.get_all(
         "Leave Application",
         filters=filters,
-        fields=[
-            "name",
-            "employee",
-            "employee_name",
-            "department",
-            "leave_type",
-            "from_date",
-            "to_date",
-            "total_leave_days",
-            "half_day",
-            "half_day_date",
-            "status",
-            "description",
-            "posting_date",
-            "leave_approver",
-            "leave_approver_name",
-            "docstatus",
-        ],
+        fields=fields,
         order_by="creation desc",
         limit_page_length=cint(limit) or 50,
         limit_start=cint(offset) or 0,
@@ -667,13 +742,51 @@ def create_leave_application(
         }
     )
     doc.insert(ignore_permissions=True)
+
+    # If the site uses a Workflow on Leave Application with "Submit for Approval",
+    # automatically transition out of Draft so approvers receive it immediately.
+    wf_field, _states = _get_active_workflow_states("Leave Application")
+    if wf_field:
+        try:
+            from frappe.model.workflow import apply_workflow
+
+            apply_workflow(doc, "Submit for Approval")
+            doc.reload()
+        except Exception:
+            pass
+
     frappe.db.commit()
     return _serialize_leave(doc.as_dict())
 
 
 @frappe.whitelist()
+def submit_leave_application(name: str):
+    """Submit a Draft or Returned Leave Application into the active Workflow approval chain."""
+    emp = _require_employee()
+    doc = frappe.get_doc("Leave Application", name)
+
+    if doc.employee != emp["name"]:
+        frappe.throw(_("You can only submit your own leave applications."), frappe.PermissionError)
+
+    if doc.status != "Open":
+        frappe.throw(_("Only Open leave applications can be submitted for approval."))
+
+    wf_field, _states = _get_active_workflow_states("Leave Application")
+    if wf_field and _has_field("Leave Application", wf_field):
+        current_state = getattr(doc, wf_field, None)
+        action = "Resubmit" if current_state == "Returned for Modification" else "Submit for Approval"
+        from frappe.model.workflow import apply_workflow
+
+        apply_workflow(doc, action)
+        doc.reload()
+        frappe.db.commit()
+
+    return _serialize_leave(doc.as_dict())
+
+
+@frappe.whitelist()
 def cancel_leave_application(name: str):
-    """Allow an employee to cancel their own Open Leave Application."""
+    """Allow an employee to cancel/withdraw their own Open Leave Application (Workflow-aware)."""
     emp = _require_employee()
     doc = frappe.get_doc("Leave Application", name)
 
@@ -683,11 +796,23 @@ def cancel_leave_application(name: str):
     if doc.status != "Open":
         frappe.throw(_("Only Open leave applications can be cancelled."))
 
+    wf_field, wf_states = _get_active_workflow_states("Leave Application")
+
     if doc.docstatus == 1:
         doc.flags.ignore_permissions = True
         doc.cancel()
     else:
         doc.db_set("status", "Cancelled", update_modified=True)
+        if wf_field and _has_field("Leave Application", wf_field):
+            target_wf_state = None
+            for candidate in ("Withdrawn", "Cancelled"):
+                if candidate in wf_states:
+                    target_wf_state = candidate
+                    break
+            if target_wf_state:
+                doc.db_set(wf_field, target_wf_state, update_modified=True)
+        if _has_field("Leave Application", "custom_current_approver"):
+            doc.db_set("custom_current_approver", None, update_modified=True)
 
     frappe.db.commit()
     return {"name": doc.name, "status": "Cancelled"}
@@ -897,28 +1022,32 @@ def get_hr_leave_applications(
             ["department", "like", q],
         ]
 
+    fields = [
+        "name",
+        "employee",
+        "employee_name",
+        "department",
+        "leave_type",
+        "from_date",
+        "to_date",
+        "total_leave_days",
+        "half_day",
+        "half_day_date",
+        "status",
+        "description",
+        "posting_date",
+        "leave_approver",
+        "leave_approver_name",
+        "docstatus",
+    ]
+    if _has_field("Leave Application", "workflow_state"):
+        fields.append("workflow_state")
+
     rows = frappe.get_all(
         "Leave Application",
         filters=filters,
         or_filters=or_filters,
-        fields=[
-            "name",
-            "employee",
-            "employee_name",
-            "department",
-            "leave_type",
-            "from_date",
-            "to_date",
-            "total_leave_days",
-            "half_day",
-            "half_day_date",
-            "status",
-            "description",
-            "posting_date",
-            "leave_approver",
-            "leave_approver_name",
-            "docstatus",
-        ],
+        fields=fields,
         order_by="creation desc",
         limit_page_length=cint(limit) or 100,
         limit_start=cint(offset) or 0,
@@ -928,7 +1057,7 @@ def get_hr_leave_applications(
 
 @frappe.whitelist()
 def action_leave_application(name: str, action: str, note: str | None = None):
-    """Approve or reject an Open Leave Application as HR."""
+    """Approve or reject an Open Leave Application as HR (Workflow-aware)."""
     _require_hr()
     action = (action or "").lower().strip()
     if action not in {"approve", "reject"}:
@@ -938,9 +1067,14 @@ def action_leave_application(name: str, action: str, note: str | None = None):
     if doc.status != "Open":
         frappe.throw(_("This leave application is no longer Open."))
 
-    doc.status = "Approved" if action == "approve" else "Rejected"
+    target_status = "Approved" if action == "approve" else "Rejected"
     if note and _has_field("Leave Application", "xcode_reviewer_note"):
         doc.xcode_reviewer_note = note
+
+    wf_field, wf_states = _get_active_workflow_states("Leave Application")
+    doc.status = target_status
+    if wf_field and target_status in wf_states and _has_field("Leave Application", wf_field):
+        setattr(doc, wf_field, target_status)
 
     doc.flags.ignore_permissions = True
     doc.save()
