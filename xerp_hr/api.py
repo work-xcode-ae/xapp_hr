@@ -128,6 +128,57 @@ def _serialize_checkin(row: dict) -> dict:
     }
 
 
+def _notify_users(
+    recipients: list[str],
+    subject: str,
+    document_type: str,
+    document_name: str,
+    exclude_user: str | None = None,
+):
+    """Create Frappe Desk bell Notification Log entries (local system notifications)."""
+    seen = set()
+    for user in recipients:
+        if not user or user in ("Guest", exclude_user) or user in seen:
+            continue
+        seen.add(user)
+        try:
+            frappe.get_doc(
+                {
+                    "doctype": "Notification Log",
+                    "for_user": user,
+                    "from_user": frappe.session.user,
+                    "type": "Alert",
+                    "document_type": document_type,
+                    "document_name": document_name,
+                    "subject": subject,
+                }
+            ).insert(ignore_permissions=True)
+        except Exception:
+            pass
+
+
+def _notify_hr_users(
+    subject: str,
+    document_type: str,
+    document_name: str,
+    exclude_user: str | None = None,
+):
+    """Notify all enabled users holding HR Manager or HR User roles via Notification Log."""
+    hr_users = frappe.get_all(
+        "Has Role",
+        filters={"role": ["in", list(HR_ROLES)], "parenttype": "User"},
+        pluck="parent",
+    )
+    if not hr_users:
+        return
+    enabled_hr_users = frappe.get_all(
+        "User",
+        filters={"name": ["in", list(set(hr_users))], "enabled": 1},
+        pluck="name",
+    )
+    _notify_users(enabled_hr_users, subject, document_type, document_name, exclude_user=exclude_user)
+
+
 def _get_active_workflow_states(doctype: str) -> tuple[str | None, list[str]]:
     """Return (workflow_state_field, [state_names]) for an active Workflow on doctype, if any."""
     wf = frappe.db.get_value(
@@ -1102,6 +1153,13 @@ def create_attendance_request(
         except Exception:
             pass
 
+    _notify_hr_users(
+        subject=f"New Attendance Request {doc.name} from {emp['employee_name']} ({reason}: {from_date} to {to_date})",
+        document_type="Attendance Request",
+        document_name=doc.name,
+        exclude_user=frappe.session.user,
+    )
+
     frappe.db.commit()
     return _serialize_attendance_request(doc.as_dict())
 
@@ -1121,6 +1179,12 @@ def submit_attendance_request(name: str):
 
         apply_workflow(doc, "Submit for Approval")
         doc.reload()
+        _notify_hr_users(
+            subject=f"Attendance Request {doc.name} from {emp['employee_name']} awaits approval ({doc.reason})",
+            document_type="Attendance Request",
+            document_name=doc.name,
+            exclude_user=frappe.session.user,
+        )
         frappe.db.commit()
 
     return _serialize_attendance_request(doc.as_dict())
@@ -1152,6 +1216,12 @@ def cancel_attendance_request(name: str):
                     doc.db_set(wf_field, "Withdrawn", update_modified=True)
                 if _has_field("Attendance Request", "xcode_approval_status"):
                     doc.db_set("xcode_approval_status", "Cancelled", update_modified=True)
+            _notify_hr_users(
+                subject=f"Attendance Request {doc.name} from {emp['employee_name']} has been withdrawn",
+                document_type="Attendance Request",
+                document_name=doc.name,
+                exclude_user=frappe.session.user,
+            )
             frappe.db.commit()
             return {"name": doc.name, "status": "Cancelled", "workflow_state": "Withdrawn"}
 
@@ -1520,6 +1590,8 @@ def action_attendance_request(name: str, action: str, note: str | None = None):
         doc.db_set("xcode_reviewer_note", note, update_modified=False)
 
     wf_field, _wf_states = _get_active_workflow_states("Attendance Request")
+    emp_user = frappe.db.get_value("Employee", doc.employee, "user_id") if doc.employee else None
+
     if wf_field and _has_field("Attendance Request", wf_field):
         from frappe.model.workflow import apply_workflow
 
@@ -1528,6 +1600,15 @@ def action_attendance_request(name: str, action: str, note: str | None = None):
         doc.reload()
         if note:
             doc.add_comment("Comment", text=f"HR {wf_action}: {note}")
+        if emp_user:
+            verb = "approved" if action == "approve" else "rejected"
+            _notify_users(
+                [emp_user],
+                subject=f"Your Attendance Request {doc.name} has been {verb}",
+                document_type="Attendance Request",
+                document_name=doc.name,
+                exclude_user=frappe.session.user,
+            )
         frappe.db.commit()
         return _serialize_attendance_request(doc.as_dict())
 
