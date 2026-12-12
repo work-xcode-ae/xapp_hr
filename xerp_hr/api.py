@@ -1690,3 +1690,53 @@ def mark_notification_read(name: str):
         doc.db_set("read", 1, update_modified=False)
         frappe.db.commit()
     return {"name": doc.name, "read": 1}
+
+
+@frappe.whitelist()
+def get_notification_document(document_type: str, document_name: str):
+    """Fetch full serialized details for a Leave Application or Attendance Request linked to a notification."""
+    user = _require_auth()
+    roles = _get_user_roles(user)
+    is_hr = _is_hr_user(roles) or user == "Administrator"
+    emp = _get_linked_employee(user)
+
+    if document_type == "Leave Application":
+        if not frappe.db.exists("Leave Application", document_name):
+            frappe.throw(_("Leave Application not found."), frappe.DoesNotExistError)
+        doc = frappe.get_doc("Leave Application", document_name)
+        row = doc.as_dict()
+        approvers = {
+            row.get(f)
+            for f in (
+                "leave_approver",
+                "custom_approver_1",
+                "custom_approver_2",
+                "custom_approver_3",
+                "custom_approver_4",
+                "custom_current_approver",
+            )
+            if row.get(f)
+        }
+        is_owner = bool(emp and doc.employee == emp["name"]) or doc.owner == user
+        if not (is_hr or is_owner or user in approvers):
+            frappe.throw(_("You do not have permission to view this leave application."), frappe.PermissionError)
+        return {
+            "document_type": "Leave Application",
+            "document": _serialize_leave(row, user),
+        }
+
+    if document_type == "Attendance Request":
+        if not frappe.db.exists("Attendance Request", document_name):
+            frappe.throw(_("Attendance Request not found."), frappe.DoesNotExistError)
+        doc = frappe.get_doc("Attendance Request", document_name)
+        is_owner = bool(emp and doc.employee == emp["name"]) or doc.owner == user
+        if not (is_hr or is_owner):
+            frappe.throw(_("You do not have permission to view this attendance request."), frappe.PermissionError)
+        serialized = _serialize_attendance_request(doc.as_dict())
+        serialized["can_approve"] = is_hr and serialized["status"] == "Open" and cint(doc.docstatus) == 0
+        return {
+            "document_type": "Attendance Request",
+            "document": serialized,
+        }
+
+    frappe.throw(_("Unsupported notification document type."))
