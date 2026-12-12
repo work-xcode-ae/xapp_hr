@@ -1,7 +1,7 @@
 import frappe
 from frappe import _
 from frappe.auth import LoginManager
-from frappe.utils import cint, flt, getdate, now_datetime, nowdate
+from frappe.utils import add_days, cint, flt, getdate, now_datetime, nowdate
 from frappe.utils.password import get_decrypted_password
 
 from xerp_hr import __version__
@@ -146,11 +146,86 @@ def _get_active_workflow_states(doctype: str) -> tuple[str | None, list[str]]:
     return wf.workflow_state_field or "workflow_state", states
 
 
-def _serialize_leave(row: dict) -> dict:
+def _compute_approvals_given(row: dict) -> int:
+    """
+    Derive the exact number of approvals completed from the non-empty approver chain
+    and custom_current_approver — never from the workflow_state label, so auto-skipped
+    empty approver slots (e.g. no Line Manager) still report 0 approvals.
+    """
+    wf_state = row.get("workflow_state") or ""
+    if cint(row.get("docstatus")) == 1 or wf_state == "Approved":
+        chain = [
+            row.get(f)
+            for f in ("custom_approver_1", "custom_approver_2", "custom_approver_3", "custom_approver_4")
+            if row.get(f)
+        ]
+        return len(chain) if chain else 1
+
+    if wf_state in {"Draft", "Returned for Modification", ""}:
+        return 0
+
+    chain = [
+        row.get(f)
+        for f in ("custom_approver_1", "custom_approver_2", "custom_approver_3", "custom_approver_4")
+        if row.get(f)
+    ]
+    current = row.get("custom_current_approver")
+    if chain and current and current in chain:
+        return chain.index(current)
+
+    return 0
+
+
+def _is_within_one_day_of_start(from_date) -> bool:
+    """True once today >= from_date - 1 day (cancel/withdraw locked per §5)."""
+    if not from_date:
+        return False
+    return getdate(nowdate()) >= getdate(add_days(getdate(from_date), -1))
+
+
+def _compute_employee_leave_action(row: dict, approvals_given: int) -> tuple[str | None, bool]:
+    """
+    Return (allowed_action, locked_by_date_rule) per §5 state machine:
+      - Rejected / Cancelled / Withdrawn / docstatus=2 -> None
+      - Approved (docstatus=1) -> 'cancel' (if today < from_date - 1 day)
+      - docstatus=0 & approvals_given == 0 -> 'delete' (no time limit)
+      - docstatus=0 & approvals_given >= 1 -> 'withdraw' (if today < from_date - 1 day)
+    """
+    docstatus = cint(row.get("docstatus"))
+    wf_state = row.get("workflow_state") or ""
+    status = row.get("status") or "Open"
+
+    if docstatus == 2 or wf_state in {"Rejected", "Cancelled", "Withdrawn"} or status in {"Rejected", "Cancelled"}:
+        return None, False
+
+    locked = _is_within_one_day_of_start(row.get("from_date"))
+
+    if docstatus == 1 or wf_state == "Approved" or status == "Approved":
+        return (None, True) if locked else ("cancel", False)
+
+    if approvals_given >= 1:
+        return (None, True) if locked else ("withdraw", False)
+
+    return "delete", False
+
+
+def _serialize_leave(row: dict, current_user: str | None = None) -> dict:
     wf_state = row.get("workflow_state")
     status = row.get("status") or "Open"
     if wf_state in {"Withdrawn", "Cancelled"} and status == "Open":
         status = "Cancelled"
+
+    approvals_given = _compute_approvals_given(row)
+    employee_action, locked_by_date = _compute_employee_leave_action(row, approvals_given)
+
+    can_approve = False
+    if current_user and cint(row.get("docstatus")) == 0 and status == "Open":
+        cur_approver = row.get("custom_current_approver")
+        if cur_approver:
+            can_approve = cur_approver == current_user or current_user == "Administrator"
+        else:
+            can_approve = _is_hr_user(_get_user_roles(current_user))
+
     return {
         "name": row.get("name"),
         "employee": row.get("employee"),
@@ -164,12 +239,49 @@ def _serialize_leave(row: dict) -> dict:
         "half_day_date": str(row.get("half_day_date")) if row.get("half_day_date") else None,
         "status": status,
         "workflow_state": wf_state,
+        "approvals_given": approvals_given,
+        "employee_action": employee_action,
+        "action_locked_by_date": locked_by_date,
+        "custom_current_approver": row.get("custom_current_approver"),
+        "can_approve": can_approve,
         "description": row.get("description"),
         "posting_date": str(row.get("posting_date")) if row.get("posting_date") else None,
         "leave_approver": row.get("leave_approver"),
         "leave_approver_name": row.get("leave_approver_name"),
         "docstatus": cint(row.get("docstatus")),
     }
+
+
+def _leave_query_fields() -> list[str]:
+    fields = [
+        "name",
+        "employee",
+        "employee_name",
+        "department",
+        "leave_type",
+        "from_date",
+        "to_date",
+        "total_leave_days",
+        "half_day",
+        "half_day_date",
+        "status",
+        "description",
+        "posting_date",
+        "leave_approver",
+        "leave_approver_name",
+        "docstatus",
+    ]
+    for opt_field in (
+        "workflow_state",
+        "custom_approver_1",
+        "custom_approver_2",
+        "custom_approver_3",
+        "custom_approver_4",
+        "custom_current_approver",
+    ):
+        if _has_field("Leave Application", opt_field):
+            fields.append(opt_field)
+    return fields
 
 
 def _resolve_attendance_request_status(row: dict) -> str:
@@ -742,36 +854,15 @@ def get_my_leave_applications(status: str | None = None, limit: int = 50, offset
     if status and status != "All":
         filters["status"] = status
 
-    fields = [
-        "name",
-        "employee",
-        "employee_name",
-        "department",
-        "leave_type",
-        "from_date",
-        "to_date",
-        "total_leave_days",
-        "half_day",
-        "half_day_date",
-        "status",
-        "description",
-        "posting_date",
-        "leave_approver",
-        "leave_approver_name",
-        "docstatus",
-    ]
-    if _has_field("Leave Application", "workflow_state"):
-        fields.append("workflow_state")
-
     rows = frappe.get_all(
         "Leave Application",
         filters=filters,
-        fields=fields,
+        fields=_leave_query_fields(),
         order_by="creation desc",
         limit_page_length=cint(limit) or 50,
         limit_start=cint(offset) or 0,
     )
-    return [_serialize_leave(r) for r in rows]
+    return [_serialize_leave(r, frappe.session.user) for r in rows]
 
 
 @frappe.whitelist()
@@ -847,35 +938,76 @@ def submit_leave_application(name: str):
 
 
 @frappe.whitelist()
+def delete_leave_application(name: str):
+    """Allow an employee to delete their own unapproved Leave Application (0 approvals given, docstatus=0)."""
+    emp = _require_employee()
+    doc = frappe.get_doc("Leave Application", name)
+
+    if doc.employee != emp["name"]:
+        frappe.throw(_("You can only delete your own leave applications."), frappe.PermissionError)
+
+    if doc.docstatus != 0:
+        frappe.throw(_("Approved or submitted leave applications cannot be deleted. Cancel instead."))
+
+    approvals_given = _compute_approvals_given(doc.as_dict())
+    if approvals_given >= 1:
+        frappe.throw(_("This request already has an approval and cannot be deleted. Please withdraw it instead."))
+
+    frappe.delete_doc("Leave Application", name)
+    frappe.db.commit()
+    return {"name": name, "deleted": True}
+
+
+@frappe.whitelist()
+def withdraw_leave_application(name: str):
+    """Withdraw a partially-approved Leave Application (>= 1 approval, docstatus=0, >1 day before start)."""
+    emp = _require_employee()
+    doc = frappe.get_doc("Leave Application", name)
+
+    if doc.employee != emp["name"]:
+        frappe.throw(_("You can only withdraw your own leave applications."), frappe.PermissionError)
+
+    if doc.docstatus != 0:
+        frappe.throw(_("Only pending leave applications can be withdrawn."))
+
+    if _is_within_one_day_of_start(doc.from_date):
+        frappe.throw(_("You can withdraw a leave only up to one full day before it starts. Please contact HR."))
+
+    # Prefer the site's whitelisted withdraw_leave Server Script if present
+    if frappe.db.exists("Server Script", {"script_type": "API", "api_method": "withdraw_leave", "disabled": 0}):
+        frappe.call("withdraw_leave", name=name)
+        frappe.db.commit()
+        return {"name": name, "status": "Cancelled", "workflow_state": "Withdrawn"}
+
+    wf_field, wf_states = _get_active_workflow_states("Leave Application")
+    doc.db_set("status", "Cancelled", update_modified=True)
+    if wf_field and _has_field("Leave Application", wf_field):
+        target_wf_state = next((s for s in ("Withdrawn", "Cancelled") if s in wf_states), None)
+        if target_wf_state:
+            doc.db_set(wf_field, target_wf_state, update_modified=True)
+    if _has_field("Leave Application", "custom_current_approver"):
+        doc.db_set("custom_current_approver", None, update_modified=True)
+
+    frappe.db.commit()
+    return {"name": doc.name, "status": "Cancelled", "workflow_state": "Withdrawn"}
+
+
+@frappe.whitelist()
 def cancel_leave_application(name: str):
-    """Allow an employee to cancel/withdraw their own Open Leave Application (Workflow-aware)."""
+    """Cancel an Approved (docstatus=1) Leave Application via native cancel (runs Before/After Cancel guards)."""
     emp = _require_employee()
     doc = frappe.get_doc("Leave Application", name)
 
     if doc.employee != emp["name"]:
         frappe.throw(_("You can only cancel your own leave applications."), frappe.PermissionError)
 
-    if doc.status != "Open":
-        frappe.throw(_("Only Open leave applications can be cancelled."))
+    if doc.docstatus != 1:
+        frappe.throw(_("Only Approved leave applications can be cancelled. Delete or withdraw pending requests instead."))
 
-    wf_field, wf_states = _get_active_workflow_states("Leave Application")
+    if _is_within_one_day_of_start(doc.from_date):
+        frappe.throw(_("You can cancel a leave only up to one full day before it starts. Please contact HR."))
 
-    if doc.docstatus == 1:
-        doc.flags.ignore_permissions = True
-        doc.cancel()
-    else:
-        doc.db_set("status", "Cancelled", update_modified=True)
-        if wf_field and _has_field("Leave Application", wf_field):
-            target_wf_state = None
-            for candidate in ("Withdrawn", "Cancelled"):
-                if candidate in wf_states:
-                    target_wf_state = candidate
-                    break
-            if target_wf_state:
-                doc.db_set(wf_field, target_wf_state, update_modified=True)
-        if _has_field("Leave Application", "custom_current_approver"):
-            doc.db_set("custom_current_approver", None, update_modified=True)
-
+    doc.cancel()
     frappe.db.commit()
     return {"name": doc.name, "status": "Cancelled"}
 
@@ -1084,59 +1216,83 @@ def get_hr_leave_applications(
             ["department", "like", q],
         ]
 
-    fields = [
-        "name",
-        "employee",
-        "employee_name",
-        "department",
-        "leave_type",
-        "from_date",
-        "to_date",
-        "total_leave_days",
-        "half_day",
-        "half_day_date",
-        "status",
-        "description",
-        "posting_date",
-        "leave_approver",
-        "leave_approver_name",
-        "docstatus",
-    ]
-    if _has_field("Leave Application", "workflow_state"):
-        fields.append("workflow_state")
-
     rows = frappe.get_all(
         "Leave Application",
         filters=filters,
         or_filters=or_filters,
-        fields=fields,
+        fields=_leave_query_fields(),
         order_by="creation desc",
         limit_page_length=cint(limit) or 100,
         limit_start=cint(offset) or 0,
     )
-    return [_serialize_leave(r) for r in rows]
+    return [_serialize_leave(r, frappe.session.user) for r in rows]
 
 
 @frappe.whitelist()
 def action_leave_application(name: str, action: str, note: str | None = None):
-    """Approve or reject an Open Leave Application as HR (Workflow-aware)."""
-    _require_hr()
+    """
+    Approve, Reject, or Return a Leave Application.
+    When an active Workflow exists (e.g. multi-level Leave Application Approval),
+    drives frappe.model.workflow.apply_workflow directly so role-gating,
+    custom_current_approver scoping, and empty-slot auto-skipping are preserved.
+    """
+    user = _require_auth()
+    roles = _get_user_roles(user)
+    if not (_is_hr_user(roles) or "Leave Approver" in roles or user == "Administrator"):
+        frappe.throw(_("Access restricted to HR or Leave Approvers."), frappe.PermissionError)
+
     action = (action or "").lower().strip()
-    if action not in {"approve", "reject"}:
-        frappe.throw(_("Invalid action. Must be approve or reject."))
+    if action not in {"approve", "reject", "return"}:
+        frappe.throw(_("Invalid action. Must be approve, reject, or return."))
 
     doc = frappe.get_doc("Leave Application", name)
-    if doc.status != "Open":
+    if doc.docstatus != 0 or doc.status != "Open":
         frappe.throw(_("This leave application is no longer Open."))
 
+    wf_field, _wf_states = _get_active_workflow_states("Leave Application")
+    if wf_field and _has_field("Leave Application", wf_field):
+        # Enforce §3 guards: must hold Leave Approver and be custom_current_approver
+        if user != "Administrator":
+            if "Leave Approver" not in roles:
+                frappe.throw(_("You need the Leave Approver role to act on this workflow."), frappe.PermissionError)
+            cur_approver = doc.get("custom_current_approver") if _has_field("Leave Application", "custom_current_approver") else None
+            if cur_approver and cur_approver != user:
+                frappe.throw(_("This request is currently awaiting approval from another approver."), frappe.PermissionError)
+
+        wf_action_map = {
+            "approve": "Approve",
+            "reject": "Reject",
+            "return": "Return for Modification",
+        }
+        wf_action = wf_action_map[action]
+
+        if note and _has_field("Leave Application", "custom_approval_remarks"):
+            doc.custom_approval_remarks = note
+            doc.db_set("custom_approval_remarks", note, update_modified=False)
+        elif action in {"reject", "return"} and _has_field("Leave Application", "custom_approval_remarks"):
+            frappe.throw(_("Please enter a reason before returning or rejecting."))
+
+        if note and _has_field("Leave Application", "xcode_reviewer_note"):
+            doc.xcode_reviewer_note = note
+            doc.db_set("xcode_reviewer_note", note, update_modified=False)
+
+        from frappe.model.workflow import apply_workflow
+
+        apply_workflow(doc, wf_action)
+        doc.reload()
+
+        if note:
+            doc.add_comment("Comment", text=f"{wf_action}: {note}")
+
+        frappe.db.commit()
+        return _serialize_leave(doc.as_dict(), user)
+
+    # Non-workflow fallback (standard HRMS site)
+    _require_hr()
     target_status = "Approved" if action == "approve" else "Rejected"
+    doc.status = target_status
     if note and _has_field("Leave Application", "xcode_reviewer_note"):
         doc.xcode_reviewer_note = note
-
-    wf_field, wf_states = _get_active_workflow_states("Leave Application")
-    doc.status = target_status
-    if wf_field and target_status in wf_states and _has_field("Leave Application", wf_field):
-        setattr(doc, wf_field, target_status)
 
     doc.flags.ignore_permissions = True
     doc.save()
@@ -1147,7 +1303,7 @@ def action_leave_application(name: str, action: str, note: str | None = None):
         doc.add_comment("Comment", text=f"HR {doc.status}: {note}")
 
     frappe.db.commit()
-    return _serialize_leave(doc.as_dict())
+    return _serialize_leave(doc.as_dict(), user)
 
 
 @frappe.whitelist()
