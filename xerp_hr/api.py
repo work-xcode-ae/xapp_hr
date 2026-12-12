@@ -203,6 +203,22 @@ def _serialize_attendance_request(row: dict) -> dict:
 
 
 def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[dict]:
+    alloc_dates = {}
+    for row in frappe.get_all(
+        "Leave Allocation",
+        filters={
+            "employee": employee,
+            "docstatus": 1,
+            "from_date": ["<=", target_date],
+            "to_date": [">=", target_date],
+        },
+        fields=["leave_type", "from_date", "to_date"],
+    ):
+        alloc_dates[row.leave_type] = {
+            "from_date": str(row.from_date) if row.from_date else None,
+            "to_date": str(row.to_date) if row.to_date else None,
+        }
+
     # Preferred: Use official HRMS leave calculation
     try:
         from hrms.hr.doctype.leave_application.leave_application import get_leave_details
@@ -212,6 +228,7 @@ def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[di
         if allocation_map:
             balances = []
             for leave_type, info in allocation_map.items():
+                dates = alloc_dates.get(leave_type, {})
                 balances.append(
                     {
                         "leave_type": leave_type,
@@ -219,6 +236,9 @@ def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[di
                         "used": flt(info.get("leaves_taken")),
                         "pending": flt(info.get("leaves_pending_approval")),
                         "remaining": flt(info.get("remaining_leaves")),
+                        "from_date": dates.get("from_date"),
+                        "to_date": dates.get("to_date"),
+                        "is_lwp": False,
                     }
                 )
             return sorted(balances, key=lambda item: item["leave_type"])
@@ -269,18 +289,21 @@ def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[di
                 "used": used,
                 "pending": pending,
                 "remaining": max(0.0, total - used),
+                "from_date": str(alloc.from_date) if alloc.from_date else None,
+                "to_date": str(alloc.to_date) if alloc.to_date else None,
+                "is_lwp": False,
             }
         )
     return sorted(results, key=lambda item: item["leave_type"])
 
 
-def _get_employee_leave_balances(employee: str, date: str | None = None) -> list[dict]:
+def _get_employee_leave_balances(employee: str, date: str | None = None, strict: bool = False) -> list[dict]:
     target_date = str(getdate(date) if date else getdate(nowdate()))
     balances = _compute_leave_balances_for_date(employee, target_date)
 
-    # If no allocations exist for today/target_date, fall back to the employee's
-    # nearest upcoming (or most recent) submitted Leave Allocation period.
-    if not balances:
+    # When not in strict mode, fall back to the nearest upcoming/latest allocation
+    # period if today has no active allocations.
+    if not balances and not strict:
         upcoming = frappe.get_all(
             "Leave Allocation",
             filters={
@@ -317,6 +340,9 @@ def _get_employee_leave_balances(employee: str, date: str | None = None) -> list
                     "used": 0.0,
                     "pending": 0.0,
                     "remaining": 0.0,
+                    "from_date": None,
+                    "to_date": None,
+                    "is_lwp": True,
                 }
             )
 
@@ -666,10 +692,46 @@ def get_my_attendance(from_date: str | None = None, to_date: str | None = None):
 
 
 @frappe.whitelist()
-def get_leave_balances(date: str | None = None):
+def get_leave_periods():
+    """Return available Leave Allocation period years for the logged-in employee."""
+    emp = _require_employee()
+    today = getdate(nowdate())
+    periods_by_year = {}
+
+    allocs = frappe.get_all(
+        "Leave Allocation",
+        filters={"employee": emp["name"], "docstatus": 1},
+        fields=["from_date", "to_date"],
+        order_by="from_date asc",
+    )
+    for row in allocs:
+        if not row.from_date:
+            continue
+        yr = getdate(row.from_date).year
+        if yr not in periods_by_year:
+            periods_by_year[yr] = {
+                "year": yr,
+                "from_date": str(row.from_date),
+                "to_date": str(row.to_date) if row.to_date else f"{yr}-12-31",
+                "has_allocations": True,
+            }
+
+    if today.year not in periods_by_year:
+        periods_by_year[today.year] = {
+            "year": today.year,
+            "from_date": f"{today.year}-01-01",
+            "to_date": f"{today.year}-12-31",
+            "has_allocations": False,
+        }
+
+    return [periods_by_year[yr] for yr in sorted(periods_by_year.keys())]
+
+
+@frappe.whitelist()
+def get_leave_balances(date: str | None = None, strict: int = 0):
     """Return leave balances by Leave Type for the logged-in employee."""
     emp = _require_employee()
-    return _get_employee_leave_balances(emp["name"], date=date)
+    return _get_employee_leave_balances(emp["name"], date=date, strict=bool(cint(strict)))
 
 
 @frappe.whitelist()
