@@ -1192,6 +1192,94 @@ def get_hr_team_attendance(
 
 
 @frappe.whitelist()
+def get_hr_employee_checkins(
+    from_date: str | None = None,
+    to_date: str | None = None,
+    log_type: str | None = None,
+    search: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """Read-only HR view of Employee Checkin logs with date range, log type, and employee search."""
+    _require_hr()
+    start = str(getdate(from_date)) if from_date else nowdate()
+    end = str(getdate(to_date)) if to_date else nowdate()
+
+    filters = {
+        "time": ["between", [f"{start} 00:00:00", f"{end} 23:59:59"]],
+    }
+    if log_type and log_type.upper() in {"IN", "OUT"}:
+        filters["log_type"] = log_type.upper()
+
+    or_filters = None
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        or_filters = [
+            ["employee_name", "like", q],
+            ["employee", "like", q],
+        ]
+
+    fields = ["name", "employee", "employee_name", "log_type", "time", "device_id"]
+    if _has_field("Employee Checkin", "latitude"):
+        fields.append("latitude")
+    if _has_field("Employee Checkin", "longitude"):
+        fields.append("longitude")
+
+    rows = frappe.get_all(
+        "Employee Checkin",
+        filters=filters,
+        or_filters=or_filters,
+        fields=fields,
+        order_by="time desc",
+        limit_page_length=cint(limit) or 100,
+        limit_start=cint(offset) or 0,
+    )
+
+    # Enrich with department from Employee in a single batched query
+    emp_ids = list({r.employee for r in rows if r.employee})
+    dept_map = {}
+    if emp_ids:
+        for e in frappe.get_all(
+            "Employee",
+            filters={"name": ["in", emp_ids]},
+            fields=["name", "department"],
+        ):
+            dept_map[e.name] = e.department
+
+    in_count = 0
+    out_count = 0
+    records = []
+    for r in rows:
+        lt = (r.log_type or "").upper()
+        if lt == "IN":
+            in_count += 1
+        elif lt == "OUT":
+            out_count += 1
+        records.append(
+            {
+                "name": r.name,
+                "employee": r.employee,
+                "employee_name": r.employee_name,
+                "department": dept_map.get(r.employee),
+                "log_type": r.log_type,
+                "time": str(r.time) if r.time else None,
+                "latitude": r.get("latitude"),
+                "longitude": r.get("longitude"),
+                "device_id": r.device_id,
+            }
+        )
+
+    return {
+        "summary": {
+            "total": len(records),
+            "in_count": in_count,
+            "out_count": out_count,
+        },
+        "records": records,
+    }
+
+
+@frappe.whitelist()
 def get_hr_leave_applications(
     status: str | None = None,
     search: str | None = None,
