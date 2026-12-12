@@ -1087,27 +1087,30 @@ def create_attendance_request(
 
 @frappe.whitelist()
 def cancel_attendance_request(name: str):
-    """Allow an employee to cancel their own Open Attendance Request."""
+    """
+    Allow an employee to delete their own Draft (docstatus=0) Attendance Request,
+    or cancel a submitted one if permitted (HR). Prevents orphaned Drafts in Desk.
+    """
     emp = _require_employee()
     doc = frappe.get_doc("Attendance Request", name)
 
     if doc.employee != emp["name"]:
-        frappe.throw(_("You can only cancel your own attendance requests."), frappe.PermissionError)
+        frappe.throw(_("You can only remove your own attendance requests."), frappe.PermissionError)
 
     current_status = _resolve_attendance_request_status(doc.as_dict())
-    if current_status != "Open":
-        frappe.throw(_("Only Open attendance requests can be cancelled."))
+    if doc.docstatus == 0:
+        if current_status not in {"Open", "Draft"}:
+            frappe.throw(_("Only Open attendance requests can be deleted."))
+        frappe.delete_doc("Attendance Request", name)
+        frappe.db.commit()
+        return {"name": name, "status": "Deleted", "deleted": True}
 
     if doc.docstatus == 1:
-        doc.flags.ignore_permissions = True
         doc.cancel()
-    elif _has_field("Attendance Request", "xcode_approval_status"):
-        doc.db_set("xcode_approval_status", "Cancelled", update_modified=True)
-    else:
-        doc.delete(ignore_permissions=True)
+        frappe.db.commit()
+        return {"name": doc.name, "status": "Cancelled"}
 
-    frappe.db.commit()
-    return {"name": doc.name, "status": "Cancelled"}
+    frappe.throw(_("This attendance request is already cancelled."))
 
 
 # ---------------------------------------------------------------------------
