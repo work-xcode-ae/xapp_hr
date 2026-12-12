@@ -285,12 +285,17 @@ def _leave_query_fields() -> list[str]:
 
 
 def _resolve_attendance_request_status(row: dict) -> str:
+    wf_state = row.get("workflow_state")
     custom_status = row.get("xcode_approval_status")
     docstatus = cint(row.get("docstatus"))
-    if docstatus == 2:
+    if docstatus == 2 or wf_state in {"Cancelled", "Withdrawn"}:
         return "Cancelled"
-    if docstatus == 1:
+    if docstatus == 1 or wf_state == "Approved":
         return "Approved"
+    if wf_state == "Rejected":
+        return "Rejected"
+    if wf_state in {"Draft", "Pending Approval"}:
+        return "Open"
     if custom_status in {"Open", "Approved", "Rejected", "Cancelled"}:
         return custom_status
     return "Open"
@@ -309,6 +314,7 @@ def _serialize_attendance_request(row: dict) -> dict:
         "reason": row.get("reason"),
         "explanation": row.get("explanation"),
         "status": _resolve_attendance_request_status(row),
+        "workflow_state": row.get("workflow_state"),
         "docstatus": cint(row.get("docstatus")),
         "creation": str(row.get("creation")) if row.get("creation") else None,
     }
@@ -1037,6 +1043,8 @@ def get_my_attendance_requests(status: str | None = None, limit: int = 50, offse
     ]
     if _has_field("Attendance Request", "xcode_approval_status"):
         fields.append("xcode_approval_status")
+    if _has_field("Attendance Request", "workflow_state"):
+        fields.append("workflow_state")
 
     rows = frappe.get_all(
         "Attendance Request",
@@ -1061,7 +1069,7 @@ def create_attendance_request(
     half_day_date: str | None = None,
     explanation: str | None = None,
 ):
-    """Create a new Open Attendance Request for the logged-in employee."""
+    """Create a new Attendance Request and submit into Workflow if active."""
     emp = _require_employee()
     is_half = cint(half_day)
 
@@ -1081,15 +1089,47 @@ def create_attendance_request(
 
     doc = frappe.get_doc(doc_data)
     doc.insert(ignore_permissions=True)
+
+    # If an active Workflow exists on Attendance Request with "Submit for Approval",
+    # automatically move it out of Draft into Pending Approval.
+    wf_field, _wf_states = _get_active_workflow_states("Attendance Request")
+    if wf_field:
+        try:
+            from frappe.model.workflow import apply_workflow
+
+            apply_workflow(doc, "Submit for Approval")
+            doc.reload()
+        except Exception:
+            pass
+
     frappe.db.commit()
+    return _serialize_attendance_request(doc.as_dict())
+
+
+@frappe.whitelist()
+def submit_attendance_request(name: str):
+    """Submit a Draft Attendance Request into the active Workflow approval queue."""
+    emp = _require_employee()
+    doc = frappe.get_doc("Attendance Request", name)
+
+    if doc.employee != emp["name"]:
+        frappe.throw(_("You can only submit your own attendance requests."), frappe.PermissionError)
+
+    wf_field, _wf_states = _get_active_workflow_states("Attendance Request")
+    if wf_field and _has_field("Attendance Request", wf_field):
+        from frappe.model.workflow import apply_workflow
+
+        apply_workflow(doc, "Submit for Approval")
+        doc.reload()
+        frappe.db.commit()
+
     return _serialize_attendance_request(doc.as_dict())
 
 
 @frappe.whitelist()
 def cancel_attendance_request(name: str):
     """
-    Allow an employee to delete their own Draft (docstatus=0) Attendance Request,
-    or cancel a submitted one if permitted (HR). Prevents orphaned Drafts in Desk.
+    Allow an employee to delete a Draft Attendance Request or withdraw a Pending Approval one.
     """
     emp = _require_employee()
     doc = frappe.get_doc("Attendance Request", name)
@@ -1097,10 +1137,24 @@ def cancel_attendance_request(name: str):
     if doc.employee != emp["name"]:
         frappe.throw(_("You can only remove your own attendance requests."), frappe.PermissionError)
 
-    current_status = _resolve_attendance_request_status(doc.as_dict())
+    wf_field, wf_states = _get_active_workflow_states("Attendance Request")
+    wf_state = getattr(doc, wf_field, None) if wf_field and _has_field("Attendance Request", wf_field) else None
+
     if doc.docstatus == 0:
-        if current_status not in {"Open", "Draft"}:
-            frappe.throw(_("Only Open attendance requests can be deleted."))
+        if wf_state == "Pending Approval":
+            try:
+                from frappe.model.workflow import apply_workflow
+
+                apply_workflow(doc, "Withdraw")
+                doc.reload()
+            except Exception:
+                if wf_field and "Withdrawn" in wf_states:
+                    doc.db_set(wf_field, "Withdrawn", update_modified=True)
+                if _has_field("Attendance Request", "xcode_approval_status"):
+                    doc.db_set("xcode_approval_status", "Cancelled", update_modified=True)
+            frappe.db.commit()
+            return {"name": doc.name, "status": "Cancelled", "workflow_state": "Withdrawn"}
+
         frappe.delete_doc("Attendance Request", name)
         frappe.db.commit()
         return {"name": name, "status": "Deleted", "deleted": True}
@@ -1422,6 +1476,8 @@ def get_hr_attendance_requests(
     ]
     if _has_field("Attendance Request", "xcode_approval_status"):
         fields.append("xcode_approval_status")
+    if _has_field("Attendance Request", "workflow_state"):
+        fields.append("workflow_state")
 
     or_filters = None
     if search and search.strip():
@@ -1448,7 +1504,7 @@ def get_hr_attendance_requests(
 
 @frappe.whitelist()
 def action_attendance_request(name: str, action: str, note: str | None = None):
-    """Approve (submit) or reject an Open Attendance Request as HR."""
+    """Approve or reject an Open Attendance Request as HR (Workflow-aware)."""
     _require_hr()
     action = (action or "").lower().strip()
     if action not in {"approve", "reject"}:
@@ -1459,10 +1515,23 @@ def action_attendance_request(name: str, action: str, note: str | None = None):
     if current_status != "Open":
         frappe.throw(_("This attendance request is no longer Open."))
 
-    doc.flags.ignore_permissions = True
     if note and _has_field("Attendance Request", "xcode_reviewer_note"):
         doc.xcode_reviewer_note = note
+        doc.db_set("xcode_reviewer_note", note, update_modified=False)
 
+    wf_field, _wf_states = _get_active_workflow_states("Attendance Request")
+    if wf_field and _has_field("Attendance Request", wf_field):
+        from frappe.model.workflow import apply_workflow
+
+        wf_action = "Approve" if action == "approve" else "Reject"
+        apply_workflow(doc, wf_action)
+        doc.reload()
+        if note:
+            doc.add_comment("Comment", text=f"HR {wf_action}: {note}")
+        frappe.db.commit()
+        return _serialize_attendance_request(doc.as_dict())
+
+    doc.flags.ignore_permissions = True
     if action == "approve":
         if _has_field("Attendance Request", "xcode_approval_status"):
             doc.xcode_approval_status = "Approved"
