@@ -713,6 +713,11 @@ def get_dashboard_summary():
             "team_today": _get_team_attendance_summary(today, today),
         }
 
+    unread_notifications = frappe.db.count(
+        "Notification Log",
+        {"for_user": user, "read": 0},
+    )
+
     return {
         "today_status": today_status,
         "first_in": first_in,
@@ -721,6 +726,7 @@ def get_dashboard_summary():
         "today_logs": list(reversed(today_logs)),
         "leave_balances": leave_balances,
         "hr_summary": hr_summary,
+        "unread_notifications": unread_notifications,
     }
 
 
@@ -1630,3 +1636,57 @@ def action_attendance_request(name: str, action: str, note: str | None = None):
 
     frappe.db.commit()
     return _serialize_attendance_request(doc.as_dict())
+
+
+# ---------------------------------------------------------------------------
+# G. Notifications (Notification Log)
+# ---------------------------------------------------------------------------
+
+
+@frappe.whitelist()
+def get_my_notifications(limit: int = 50, offset: int = 0):
+    """Return local Frappe Notification Log alerts for the logged-in user."""
+    user = _require_auth()
+    unread_count = frappe.db.count("Notification Log", {"for_user": user, "read": 0})
+    rows = frappe.get_all(
+        "Notification Log",
+        filters={"for_user": user},
+        fields=[
+            "name",
+            "subject",
+            "document_type",
+            "document_name",
+            "from_user",
+            "read",
+            "creation",
+        ],
+        order_by="creation desc",
+        limit_page_length=cint(limit) or 50,
+        limit_start=cint(offset) or 0,
+    )
+    records = [
+        {
+            "name": r.name,
+            "subject": r.subject or "",
+            "document_type": r.document_type,
+            "document_name": r.document_name,
+            "from_user": r.from_user,
+            "read": cint(r.read),
+            "creation": str(r.creation) if r.creation else None,
+        }
+        for r in rows
+    ]
+    return {"unread_count": unread_count, "records": records}
+
+
+@frappe.whitelist()
+def mark_notification_read(name: str):
+    """Mark a single Notification Log item as read for the logged-in user."""
+    user = _require_auth()
+    doc = frappe.get_doc("Notification Log", name)
+    if doc.for_user != user:
+        frappe.throw(_("You can only update your own notifications."), frappe.PermissionError)
+    if not cint(doc.read):
+        doc.db_set("read", 1, update_modified=False)
+        frappe.db.commit()
+    return {"name": doc.name, "read": 1}

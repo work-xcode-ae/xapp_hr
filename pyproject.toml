@@ -16,3 +16,6 @@ build-backend = "flit_core.buildapi"
 [tool.bench.frappe-dependencies]
 frappe = ">=14.0.0"
 hrms = ">=14.0.0"
+
+[tool.pyrefly]
+ignore-missing-imports = ["frappe", "frappe.*", "hrms", "hrms.*"]
