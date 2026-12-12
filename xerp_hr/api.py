@@ -61,11 +61,12 @@ def _get_linked_employee(user: str) -> dict | None:
 def _require_employee(user: str | None = None) -> dict:
     user = user or _require_auth()
     emp = _get_linked_employee(user)
-    if not emp:
+    if emp is None:
         frappe.throw(
             _("No active Employee record is linked to your account."),
             frappe.PermissionError,
         )
+        raise frappe.PermissionError
     return emp
 
 
@@ -410,7 +411,7 @@ def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[di
                         "is_lwp": False,
                     }
                 )
-            return sorted(balances, key=lambda item: item["leave_type"])
+            return sorted(balances, key=lambda item: str(item.get("leave_type") or ""))
     except Exception:
         pass
 
@@ -463,7 +464,7 @@ def _compute_leave_balances_for_date(employee: str, target_date: str) -> list[di
                 "is_lwp": False,
             }
         )
-    return sorted(results, key=lambda item: item["leave_type"])
+    return sorted(results, key=lambda item: str(item.get("leave_type") or ""))
 
 
 def _get_employee_leave_balances(employee: str, date: str | None = None, strict: bool = False) -> list[dict]:
@@ -929,6 +930,30 @@ def get_my_leave_applications(status: str | None = None, limit: int = 50, offset
 
 
 @frappe.whitelist()
+def get_my_leave_approvals(limit: int = 50, offset: int = 0):
+    """Return Open Leave Applications currently awaiting approval from the signed-in user."""
+    user = _require_auth()
+    filters: dict[str, object] = {
+        "docstatus": 0,
+        "status": "Open",
+    }
+    if _has_field("Leave Application", "custom_current_approver"):
+        filters["custom_current_approver"] = user
+    else:
+        filters["leave_approver"] = user
+
+    rows = frappe.get_all(
+        "Leave Application",
+        filters=filters,
+        fields=_leave_query_fields(),
+        order_by="creation desc",
+        limit_page_length=cint(limit) or 50,
+        limit_start=cint(offset) or 0,
+    )
+    return [_serialize_leave(r, user) for r in rows]
+
+
+@frappe.whitelist()
 def create_leave_application(
     leave_type: str,
     from_date: str,
@@ -1264,7 +1289,7 @@ def get_hr_team_attendance(
 
     summary = _get_team_attendance_summary(start, end)
 
-    filters = {
+    filters: dict[str, object] = {
         "docstatus": 1,
         "attendance_date": ["between", [start, end]],
     }
@@ -1338,7 +1363,7 @@ def get_hr_employee_checkins(
     start = str(getdate(from_date)) if from_date else nowdate()
     end = str(getdate(to_date)) if to_date else nowdate()
 
-    filters = {
+    filters: dict[str, object] = {
         "time": ["between", [f"{start} 00:00:00", f"{end} 23:59:59"]],
     }
     if log_type and log_type.upper() in {"IN", "OUT"}:
