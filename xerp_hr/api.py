@@ -1764,4 +1764,327 @@ def get_notification_document(document_type: str, document_name: str):
             "document": serialized,
         }
 
+    if document_type == "Expense Claim":
+        if not frappe.db.exists("Expense Claim", document_name):
+            frappe.throw(_("Expense Claim not found."), frappe.DoesNotExistError)
+        doc = frappe.get_doc("Expense Claim", document_name)
+        is_owner = bool(emp and doc.employee == emp["name"]) or doc.owner == user
+        is_approver = _can_approve_expense_claim(doc, user, roles)
+        if not (is_hr or is_owner or is_approver):
+            frappe.throw(_("You do not have permission to view this expense claim."), frappe.PermissionError)
+        return {
+            "document_type": "Expense Claim",
+            "document": _serialize_expense_claim(doc, user, roles),
+        }
+
     frappe.throw(_("Unsupported notification document type."))
+
+
+# ---------------------------------------------------------------------------
+# H. Expense Claims (Employee Self-Service & HR / Expense Approver)
+# ---------------------------------------------------------------------------
+
+
+def _can_approve_expense_claim(doc, user: str, roles: list[str]) -> bool:
+    if cint(doc.docstatus) != 0:
+        return False
+    if (doc.approval_status or "Draft") != "Draft":
+        return False
+    if user == "Administrator" or _is_hr_user(roles):
+        return True
+    if "Expense Approver" in roles:
+        if not doc.expense_approver or doc.expense_approver == user:
+            return True
+    return False
+
+
+def _serialize_expense_claim(doc, current_user: str | None = None, roles: list[str] | None = None) -> dict:
+    currency = (
+        frappe.db.get_value("Company", doc.company, "default_currency")
+        if getattr(doc, "company", None)
+        else None
+    ) or "AED"
+
+    items = []
+    for row in getattr(doc, "expenses", None) or []:
+        items.append(
+            {
+                "name": row.name,
+                "expense_date": str(row.expense_date) if row.expense_date else None,
+                "expense_type": row.expense_type,
+                "amount": flt(row.amount),
+                "sanctioned_amount": flt(row.sanctioned_amount),
+                "description": row.description or "",
+            }
+        )
+
+    can_approve = False
+    if current_user:
+        user_roles = roles if roles is not None else _get_user_roles(current_user)
+        can_approve = _can_approve_expense_claim(doc, current_user, user_roles)
+
+    display_status = doc.status or doc.approval_status or "Draft"
+    if cint(doc.docstatus) == 2:
+        display_status = "Cancelled"
+    elif doc.approval_status == "Rejected":
+        display_status = "Rejected"
+    elif cint(doc.docstatus) == 1 and display_status in {"Unpaid", "Submitted", ""}:
+        display_status = "Approved"
+
+    return {
+        "name": doc.name,
+        "employee": doc.employee,
+        "employee_name": doc.employee_name,
+        "department": doc.department,
+        "company": doc.company,
+        "posting_date": str(doc.posting_date) if doc.posting_date else None,
+        "total_claimed_amount": flt(doc.total_claimed_amount),
+        "total_sanctioned_amount": flt(doc.total_sanctioned_amount),
+        "approval_status": doc.approval_status or "Draft",
+        "status": display_status,
+        "currency": currency,
+        "remark": doc.remark or "",
+        "expense_approver": doc.expense_approver,
+        "docstatus": cint(doc.docstatus),
+        "can_approve": can_approve,
+        "expenses": items,
+    }
+
+
+@frappe.whitelist()
+def get_expense_claim_types():
+    """Return all configured Expense Claim Types and the employee's company currency."""
+    user = _require_auth()
+    emp = _get_linked_employee(user)
+    currency = "AED"
+    if emp and emp.get("company"):
+        currency = frappe.db.get_value("Company", emp["company"], "default_currency") or "AED"
+
+    rows = frappe.get_all(
+        "Expense Claim Type",
+        fields=["name", "description"],
+        order_by="name asc",
+        limit_page_length=100,
+    )
+    return {
+        "currency": currency,
+        "types": [{"name": r.name, "description": r.description or ""} for r in rows],
+    }
+
+
+@frappe.whitelist()
+def get_my_expense_claims(status: str | None = None, limit: int = 50, offset: int = 0):
+    """Return Expense Claims for the logged-in employee."""
+    emp = _require_employee()
+    user = frappe.session.user
+    roles = _get_user_roles(user)
+
+    names = frappe.get_all(
+        "Expense Claim",
+        filters={"employee": emp["name"]},
+        pluck="name",
+        order_by="creation desc",
+        limit_page_length=cint(limit) or 50,
+        limit_start=cint(offset) or 0,
+    )
+
+    results = []
+    for name in names:
+        doc = frappe.get_doc("Expense Claim", name)
+        item = _serialize_expense_claim(doc, user, roles)
+        if status and status != "All" and item["status"] != status:
+            continue
+        results.append(item)
+    return results
+
+
+@frappe.whitelist()
+def create_expense_claim(
+    expenses=None,
+    posting_date: str | None = None,
+    remark: str | None = None,
+):
+    """Create a new Draft Expense Claim for the logged-in employee and notify HR / Expense Approver."""
+    emp = _require_employee()
+    user = frappe.session.user
+    roles = _get_user_roles(user)
+
+    if isinstance(expenses, str):
+        expenses = frappe.parse_json(expenses)
+
+    if not isinstance(expenses, list) or len(expenses) == 0:
+        frappe.throw(_("Please add at least one expense item."))
+
+    child_rows = []
+    for row in expenses:
+        expense_type = (row.get("expense_type") or "").strip()
+        amount = flt(row.get("amount"))
+        if not expense_type:
+            frappe.throw(_("Expense Type is required for every item."))
+        if amount <= 0:
+            frappe.throw(_("Amount must be greater than 0."))
+        child_rows.append(
+            {
+                "expense_date": getdate(row.get("expense_date") or nowdate()),
+                "expense_type": expense_type,
+                "amount": amount,
+                "sanctioned_amount": amount,
+                "description": (row.get("description") or "").strip(),
+            }
+        )
+
+    expense_approver = frappe.db.get_value("Employee", emp["name"], "expense_approver")
+    payable_account = frappe.db.get_value("Company", emp["company"], "default_expense_claim_payable_account")
+
+    doc_data: dict[str, object] = {
+        "doctype": "Expense Claim",
+        "employee": emp["name"],
+        "company": emp["company"],
+        "posting_date": getdate(posting_date or nowdate()),
+        "approval_status": "Draft",
+        "remark": (remark or "").strip(),
+        "expenses": child_rows,
+    }
+    if expense_approver:
+        doc_data["expense_approver"] = expense_approver
+    if payable_account:
+        doc_data["payable_account"] = payable_account
+
+    doc = frappe.get_doc(doc_data)
+    doc.insert(ignore_permissions=True)
+
+    # Notify expense approver + HR users
+    subject = f"New Expense Claim {doc.name} from {emp['employee_name']} ({flt(doc.total_claimed_amount):.2f})"
+    if expense_approver:
+        _notify_users(
+            [expense_approver],
+            subject=subject,
+            document_type="Expense Claim",
+            document_name=doc.name,
+            exclude_user=user,
+        )
+    _notify_hr_users(
+        subject=subject,
+        document_type="Expense Claim",
+        document_name=doc.name,
+        exclude_user=user,
+    )
+
+    frappe.db.commit()
+    return _serialize_expense_claim(doc, user, roles)
+
+
+@frappe.whitelist()
+def delete_expense_claim(name: str):
+    """Allow an employee to delete their own Draft (unapproved) Expense Claim."""
+    emp = _require_employee()
+    doc = frappe.get_doc("Expense Claim", name)
+
+    if doc.employee != emp["name"]:
+        frappe.throw(_("You can only delete your own expense claims."), frappe.PermissionError)
+
+    if cint(doc.docstatus) != 0 or (doc.approval_status or "Draft") != "Draft":
+        frappe.throw(_("Only Draft expense claims can be deleted."))
+
+    frappe.delete_doc("Expense Claim", name, ignore_permissions=True)
+    frappe.db.commit()
+    return {"name": name, "deleted": True}
+
+
+@frappe.whitelist()
+def get_hr_expense_claims(
+    status: str | None = None,
+    search: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """HR / Expense Approver view of employee Expense Claims."""
+    user = _require_auth()
+    roles = _get_user_roles(user)
+    if not (_is_hr_user(roles) or "Expense Approver" in roles or user == "Administrator"):
+        frappe.throw(_("Access restricted to HR or Expense Approvers."), frappe.PermissionError)
+
+    filters: dict[str, object] = {}
+    if not (_is_hr_user(roles) or user == "Administrator"):
+        filters["expense_approver"] = user
+
+    or_filters = None
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        or_filters = [
+            ["employee_name", "like", q],
+            ["employee", "like", q],
+            ["department", "like", q],
+        ]
+
+    names = frappe.get_all(
+        "Expense Claim",
+        filters=filters,
+        or_filters=or_filters,
+        pluck="name",
+        order_by="creation desc",
+        limit_page_length=cint(limit) or 100,
+        limit_start=cint(offset) or 0,
+    )
+
+    results = []
+    for name in names:
+        doc = frappe.get_doc("Expense Claim", name)
+        item = _serialize_expense_claim(doc, user, roles)
+        if status and status != "All":
+            if status == "Open" and item["status"] != "Draft":
+                continue
+            elif status != "Open" and item["status"] != status:
+                continue
+        results.append(item)
+    return results
+
+
+@frappe.whitelist()
+def action_expense_claim(name: str, action: str, note: str | None = None):
+    """Approve or Reject a Draft Expense Claim as HR / Expense Approver."""
+    user = _require_auth()
+    roles = _get_user_roles(user)
+    doc = frappe.get_doc("Expense Claim", name)
+
+    if not _can_approve_expense_claim(doc, user, roles):
+        frappe.throw(_("You do not have permission to act on this expense claim."), frappe.PermissionError)
+
+    action = (action or "").lower().strip()
+    if action not in {"approve", "reject"}:
+        frappe.throw(_("Invalid action. Must be approve or reject."))
+
+    doc.flags.ignore_permissions = True
+    if action == "approve":
+        doc.approval_status = "Approved"
+        for row in doc.expenses or []:
+            if not flt(row.sanctioned_amount):
+                row.sanctioned_amount = flt(row.amount)
+    else:
+        doc.approval_status = "Rejected"
+
+    if note:
+        existing_remark = (doc.remark or "").strip()
+        label = "Approved" if action == "approve" else "Rejected"
+        doc.remark = f"{existing_remark}\n{label}: {note}".strip() if existing_remark else f"{label}: {note}"
+
+    doc.save()
+    if cint(doc.docstatus) == 0:
+        doc.submit()
+
+    if note:
+        doc.add_comment("Comment", text=f"HR {doc.approval_status}: {note}")
+
+    emp_user = frappe.db.get_value("Employee", doc.employee, "user_id") if doc.employee else None
+    if emp_user:
+        verb = "approved" if action == "approve" else "rejected"
+        _notify_users(
+            [emp_user],
+            subject=f"Your Expense Claim {doc.name} has been {verb}",
+            document_type="Expense Claim",
+            document_name=doc.name,
+            exclude_user=user,
+        )
+
+    frappe.db.commit()
+    return _serialize_expense_claim(doc, user, roles)
