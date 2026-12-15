@@ -1,3 +1,5 @@
+import base64
+
 import frappe
 from frappe import _
 from frappe.auth import LoginManager
@@ -765,7 +767,6 @@ def create_checkin(
 
     doc = frappe.get_doc(doc_data)
     doc.insert(ignore_permissions=True)
-    frappe.db.commit()
 
     return _serialize_checkin(doc.as_dict())
 
@@ -1831,6 +1832,16 @@ def _serialize_expense_claim(doc, current_user: str | None = None, roles: list[s
     elif cint(doc.docstatus) == 1 and display_status in {"Unpaid", "Submitted", ""}:
         display_status = "Approved"
 
+    attachments = frappe.get_all(
+        "File",
+        filters={
+            "attached_to_doctype": "Expense Claim",
+            "attached_to_name": doc.name,
+        },
+        fields=["name", "file_name", "file_url"],
+        order_by="creation asc",
+    )
+
     return {
         "name": doc.name,
         "employee": doc.employee,
@@ -1848,6 +1859,14 @@ def _serialize_expense_claim(doc, current_user: str | None = None, roles: list[s
         "docstatus": cint(doc.docstatus),
         "can_approve": can_approve,
         "expenses": items,
+        "attachments": [
+            {
+                "name": f.name,
+                "file_name": f.file_name,
+                "file_url": f.file_url,
+            }
+            for f in attachments
+        ],
     }
 
 
@@ -1903,6 +1922,7 @@ def create_expense_claim(
     expenses=None,
     posting_date: str | None = None,
     remark: str | None = None,
+    attachments=None,
 ):
     """Create a new Draft Expense Claim for the logged-in employee and notify HR / Expense Approver."""
     emp = _require_employee()
@@ -1914,6 +1934,7 @@ def create_expense_claim(
 
     if not isinstance(expenses, list) or len(expenses) == 0:
         frappe.throw(_("Please add at least one expense item."))
+        raise frappe.ValidationError
 
     child_rows = []
     for row in expenses:
@@ -1952,6 +1973,34 @@ def create_expense_claim(
 
     doc = frappe.get_doc(doc_data)
     doc.insert(ignore_permissions=True)
+
+    # Save optional base64 receipt attachments onto the Expense Claim
+    if isinstance(attachments, str):
+        attachments = frappe.parse_json(attachments)
+    if isinstance(attachments, list):
+        for idx, att in enumerate(attachments):
+            if not isinstance(att, dict):
+                continue
+            b64_data = att.get("content_base64") or ""
+            if not b64_data:
+                continue
+            if "," in b64_data:
+                b64_data = b64_data.split(",", 1)[1]
+            filename = (att.get("filename") or f"receipt_{idx + 1}.jpg").strip()
+            try:
+                file_bytes = base64.b64decode(b64_data)
+                frappe.get_doc(
+                    {
+                        "doctype": "File",
+                        "file_name": filename,
+                        "attached_to_doctype": "Expense Claim",
+                        "attached_to_name": doc.name,
+                        "content": file_bytes,
+                        "is_private": 1,
+                    }
+                ).insert(ignore_permissions=True)
+            except Exception:
+                pass
 
     # Notify expense approver + HR users
     subject = f"New Expense Claim {doc.name} from {emp['employee_name']} ({flt(doc.total_claimed_amount):.2f})"
